@@ -10,7 +10,11 @@ const STATES = {
 
 async function request(message, payload) {
   const response = await Editor.Message.request(NAME, message, payload);
-  if (!response?.ok) throw new Error(response?.error?.message || '插件主进程未返回结果');
+  if (!response?.ok) {
+    const error = new Error(response?.error?.message || '插件主进程未返回结果');
+    error.code = response?.error?.code;
+    throw error;
+  }
   return response.data;
 }
 
@@ -41,7 +45,7 @@ function setup(panel) {
     for (const option of $.targets.options) {
       const target = targetList.find((item) => item.id === option.value);
       if (!target) continue;
-      const prefix = id === target.id && next.connected && next.port === Number($.port.value) ? '已连接 · ' : '';
+      const prefix = next.connected && target.selectionKey && next.selectionKey === target.selectionKey ? '已连接 · ' : '';
       option.textContent = `${prefix}${target.title || '无标题'} — ${target.url}`;
     }
   }
@@ -101,13 +105,15 @@ function setup(panel) {
     try {
       const targets = await request('list-browser-targets', port);
       if (closed || port !== Number($.port.value)) return;
-      const selected = $.targets.value;
+      const selected = targetList.find(({ id }) => id === $.targets.value);
       targetList = targets;
       $.targets.replaceChildren(new Option(targets.length ? '选择 Chrome 页签' : '没有可用页签', ''));
       for (const target of targets) {
         $.targets.add(new Option(`${target.connected ? '已连接 · ' : ''}${target.title || '无标题'} — ${target.url}`, target.id));
       }
-      if (targets.some(({ id }) => id === selected)) $.targets.value = selected;
+      if (selected && targets.some((target) => target.selectionKey === selected.selectionKey)) {
+        $.targets.value = selected.id;
+      }
       $.connect.disabled = !$.targets.value;
     } finally {
       if (!closed) {
@@ -131,6 +137,7 @@ function setup(panel) {
     } catch (error) {
       if (!closed && revision === viewRevision) {
         const completedRevision = ++viewRevision;
+        if (error.code === 'TARGET_CHANGED') clearTargets();
         await refresh();
         if (!closed && completedRevision === viewRevision) $.message.textContent = error.message;
       }
@@ -151,10 +158,13 @@ function setup(panel) {
   on($.check, 'click', health);
   on($.install, 'click', () => request('bridge-install-guide'));
   on($.scan, 'click', scan);
-  on($.port, 'input', () => {
+  function clearTargets() {
     targetList = [];
     $.targets.replaceChildren(new Option('请扫描页签', ''));
     $.connect.disabled = true;
+  }
+  on($.port, 'input', () => {
+    clearTargets();
     $.install.hidden = true;
     for (const element of [$.relay, $.extension, $.discovery]) element.textContent = '待检查';
   });
@@ -162,7 +172,8 @@ function setup(panel) {
   on($.connect, 'click', () => {
     const target = targetList.find(({ id }) => id === $.targets.value);
     if (!target) throw new Error('请先选择页签');
-    return change({ action: 'connect', port: readPort(), targetId: target.id, url: target.url, title: target.title });
+    return change({ action: 'connect', port: readPort(), targetId: target.id,
+      selectionKey: target.selectionKey, url: target.url, title: target.title });
   });
   on($.adopt, 'click', () => {
     const url = $.url.value.trim();

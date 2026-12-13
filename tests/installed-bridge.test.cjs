@@ -4,7 +4,7 @@ const { test } = require('node:test');
 const { WebSocket } = require('ws');
 const { ConnectionService } = require('../src/connection.cjs');
 const { InstalledBridgeAdapter, LegacyRelay } = require('../src/installed-bridge.cjs');
-const { BrowserError } = require('../src/contract.cjs');
+const { BrowserError, browserKey } = require('../src/contract.cjs');
 
 const ORIGIN = 'chrome-extension://nebfobgfljofcokgognlfkbnfmmdaccm';
 const tabs = [
@@ -20,7 +20,9 @@ test('the installed 2.4 bridge can list and select tabs via a read-only loopback
   const adapter = new InstalledBridgeAdapter({
     async health() { return { extensionConnected: tunnelReady, relayAvailable: true, discoveryAvailable }; },
     async list() {
-      if (tunnelReady) return [{ id: '1', url: tabs[0].url, title: 'Different tab with the same URL' }];
+      if (tunnelReady) return [{
+        id: '1', url: tabs[0].url, title: 'Different tab with the same URL', [browserKey]: 'tunnel-browser',
+      }];
       throw new BrowserError('TRANSPORT_ERROR', 'Default port occupied by a different server');
     },
     async dispose() {},
@@ -36,9 +38,11 @@ test('the installed 2.4 bridge can list and select tabs via a read-only loopback
 
   const peer = new WebSocket('ws://' + address, { origin: ORIGIN });
   const commands = [];
+  let tabsBeforeRouteChange;
   peer.on('message', (raw) => {
     const message = JSON.parse(raw);
     commands.push(message.code);
+    if (tabsBeforeRouteChange !== undefined && --tabsBeforeRouteChange === 0) tunnelReady = true;
     peer.send(JSON.stringify({ type: 'result', id: message.id, result: { ok: true, data: tabs } }));
   });
   await once(peer, 'open');
@@ -50,19 +54,25 @@ test('the installed 2.4 bridge can list and select tabs via a read-only loopback
   const listed = await service.run({ action: 'list', port: 9220 });
   const [first, second] = listed;
   assert.deepEqual(listed.map(({ url }) => url), [tabs[0].url, tabs[1].url]);
-  assert.equal((await service.run({ action: 'connect', port: 9220, targetId: first.id })).transport, 'chrome-tab-metadata');
+  const select = (target, port = 9220) => service.run({
+    action: 'connect', port, targetId: target.id, selectionKey: target.selectionKey, url: target.url, title: target.title,
+  });
+  assert.equal((await select(first)).transport, 'chrome-tab-metadata');
   assert.equal((await service.pageStatus()).target.url, tabs[0].url);
-  assert.equal((await service.run({ action: 'connect', port: 9220, targetId: second.id })).target.url, tabs[1].url);
+  assert.equal((await select(second)).target.url, tabs[1].url);
   assert.equal((await service.run({ action: 'disconnect' })).connected, false);
   assert.ok(commands.length > 0);
   assert.deepEqual(commands, commands.map(() => ({ cmd: 'tabs' })));
   assert.deepEqual((await service.run({ action: 'list', port: 9220 })).map(({ id }) => id), [first.id, second.id]);
 
+  tabsBeforeRouteChange = 2;
+  await assert.rejects(select(first), { code: 'TARGET_CHANGED' });
+  assert.equal(service.status().connected, false);
   tunnelReady = true;
   assert.equal((await service.run({ action: 'list', port: 9220 }))[0].id, '1');
-  await assert.rejects(service.run({ action: 'connect', port: 9220, targetId: first.id,
-    url: first.url, title: first.title }), { code: 'NOT_FOUND' });
+  await assert.rejects(select(first), { code: 'TARGET_CHANGED' });
   assert.deepEqual((await service.run({ action: 'list', port: 18765 })).map(({ id }) => id), [first.id, second.id]);
+  await assert.rejects(select(first, 18765), { code: 'TARGET_CHANGED' });
   discoveryAvailable = false;
   assert.equal((await service.bridgeStatus(9220)).mode, 'metadata');
   assert.equal((await service.run({ action: 'list', port: 9220 }))[0].id, first.id);

@@ -83,7 +83,7 @@ $env:COCOS_MCP_AUTH_TOKEN = Read-Host 'MCP 控制令牌'
 '@ | node scripts/mcp-session.cjs --runtime
 ```
 
-也可通过 MCP 连接页签。先调用 `browser_connect` 的 `list`，然后用 `{"action":"connect","targetId":"<列表返回的 id>"}` 连接，再用 `browser_page status` 回读标题和 URL。使用只读令牌时，由 Creator 面板或有控制权限的会话选择页签，客户端可通过 `browser_page status` 读取。
+也可通过 MCP 连接页签。先调用 `browser_connect` 的 `list`，从选中的同一行取出 `id` 和 `selectionKey`，用 `{"action":"connect","targetId":"<id>","selectionKey":"<selectionKey>"}` 连接，再用 `browser_page status` 回读标题和 URL。自定义端口时，两次调用使用同一端口。若提示重新选页，请重新扫描并确认目标。使用只读令牌时，由 Creator 面板或有控制权限的会话选择页签，客户端可通过 `browser_page status` 读取。
 
 ## 排查连接问题
 
@@ -110,10 +110,10 @@ npm.cmd run release
 
 ## 实机验证
 
-先在 Creator 面板断开活动页签，释放接管连接。在 Chrome 打开两个地址不同的测试页，每个地址保留一个页签，然后用实际 URL 替换下面的示例值。脚本依次连接两个页签，回读页面身份，并确认断开后两个页签仍可发现。使用其他接管端口时，可在末尾追加端口号。
+确认 Chrome 已连到 cdp-tunnel 3.6.4。先在 Creator 面板断开活动页签，释放接管连接。在 Chrome 打开两个地址不同的测试页，每个地址保留一个页签，然后用地址栏中的实际 URL 替换下面的示例值。脚本依次连接两个页签并回读身份，关闭本次建立的调试 WebSocket，再校验新会话能回读原页签。显式断开后，检查 detach 回执以及原先两个页签的 ID 和 URL。使用其他端口时，按顺序在末尾追加接管端口和 relay 端口。
 
 ```powershell
-node scripts/verify-bridge.cjs http://127.0.0.1:7456/ http://127.0.0.1:7457/
+node scripts/verify-bridge.cjs http://localhost:7456/ http://127.0.0.1:7457/
 ```
 
 自动测试范围和实机进度见 [首版验收记录](docs/acceptance.md)，实现范围见 [开发计划](docs/development-plan.md)。

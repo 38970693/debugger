@@ -118,20 +118,22 @@ class LegacyBrowser extends EventEmitter {
 }
 
 class LegacyPage extends EventEmitter {
-  constructor(browser, tabId) {
+  constructor(browser, tabId, verifySource) {
     super();
     this.browser = browser;
     this.tabId = tabId;
     this.transport = 'chrome-tab-metadata';
+    this.verifySource = verifySource;
     this.onBrowserLoss = () => this.emit('lost');
     browser.once('lost', this.onBrowserLoss);
   }
 
   get lost() { return !this.browser.ready; }
 
-  async identity(signal) {
+  async identity(signal, { confirmSource = false } = {}) {
     const tab = (await this.browser.tabs(signal)).find(({ id }) => id === this.tabId);
     if (!tab) throw new BrowserError('NOT_FOUND', 'Chrome 中的页签已关闭或不再是 HTTP/HTTPS 页签');
+    if (confirmSource) await this.verifySource(signal);
     return { title: tab.title, url: tab.url };
   }
 
@@ -261,11 +263,22 @@ class InstalledBridgeAdapter {
   }
 
   async attach(port, id, signal, key) {
-    if (!key?.startsWith('legacy:')) return this.tunnel.attach(port, id, signal, key);
-    signal?.throwIfAborted();
-    const browser = this.legacy.source();
-    if (browser.key !== key) throw transportError('Chrome 配置已变化，请重新扫描页签');
-    return new LegacyPage(browser, id);
+    const useMetadata = key?.startsWith('legacy:') ?? false;
+    const changed = () => new BrowserError('TARGET_CHANGED', '浏览器来源已变化，请重新扫描并选择页签');
+    const verifyRoute = async (checkSignal) => {
+      if (port === DEFAULT_PORT && (await this.route(port, checkSignal)).useMetadata !== useMetadata) throw changed();
+    };
+    if (!useMetadata) return this.tunnel.attach(port, id, signal, key, verifyRoute);
+
+    const verifySource = async (checkSignal) => {
+      await verifyRoute(checkSignal);
+      checkSignal?.throwIfAborted();
+      const browser = this.legacy.source();
+      if (browser.key !== key) throw changed();
+      return browser;
+    };
+    const browser = await verifySource(signal);
+    return new LegacyPage(browser, id, verifySource);
   }
 
   async dispose() {

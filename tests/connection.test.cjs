@@ -5,9 +5,21 @@ const { setTimeout: delay } = require('node:timers/promises');
 const { ConnectionService } = require('../src/connection.cjs');
 const { browserKey, BrowserError } = require('../src/contract.cjs');
 
-const left = { id: 'A', url: 'http://localhost:7457/?screen=one', title: 'Left' };
-const right = { id: 'B', url: 'http://localhost:7457/?screen=two', title: 'Right', active: true };
-const connect = (targetId) => ({ action: 'connect', targetId, port: 9220 });
+const left = { id: 'A', url: 'http://localhost:7457/?screen=one', title: 'Left', [browserKey]: 'browser-1' };
+const right = { id: 'B', url: 'http://localhost:7457/?screen=two', title: 'Right', active: true, [browserKey]: 'browser-1' };
+
+async function connect(service, targetId) {
+  const targets = await service.run({ action: 'list', port: 9220 });
+  const { selectionKey } = targets.find((target) => target.id === targetId);
+  return service.run({ action: 'connect', port: 9220, targetId, selectionKey });
+}
+
+async function afterLoss(service, page) {
+  page.lose();
+  const signal = AbortSignal.timeout(3000);
+  while (service.status().reconnecting) await delay(1, undefined, { signal });
+  return service.status();
+}
 
 class Page extends EventEmitter {
   constructor(target) {
@@ -52,9 +64,9 @@ for (const replacement of ['switch', 'disconnect']) {
       },
     });
     t.after(() => service.dispose());
-    const first = assert.rejects(service.run(connect('A')), { code: 'REVISION_CONFLICT' });
+    const first = assert.rejects(connect(service, 'A'), { code: 'REVISION_CONFLICT' });
     await attaching;
-    if (replacement === 'switch') await service.run(connect('B'));
+    if (replacement === 'switch') await connect(service, 'B');
     else await service.run({ action: 'disconnect' });
     unblock(late);
     await first;
@@ -63,36 +75,76 @@ for (const replacement of ['switch', 'disconnect']) {
   });
 }
 
-test('disconnect recovery attaches a unique replacement and stops on ambiguous identity', async (t) => {
-  let targets = [{ ...left, [browserKey]: 'browser-1' }];
+for (const [reason, replacement] of [
+  ['browser changed', [{ ...left, [browserKey]: 'browser-2' }]],
+  ['original ID disappeared', [{ ...left, id: 'B' }]],
+  ['original ID navigated and another tab has its old identity', [{ ...left, url: right.url }, { ...left, id: 'B' }]],
+]) {
+  test(`recovery requests a new selection when ${reason}`, async (t) => {
+    let targets = [left];
+    let scans = 0;
+    const pages = [];
+    const service = new ConnectionService({
+      async list() { scans++; return targets; },
+      async attach(_, id) {
+        const page = new Page(targets.find((target) => target.id === id));
+        pages.push(page);
+        return page;
+      },
+    }, { recoveryDelays: [0, 0] });
+    t.after(() => service.dispose());
+    await connect(service, 'A');
+    targets = replacement;
+    scans = 0;
+    const status = await afterLoss(service, pages[0]);
+    assert.equal(status.state, 'failed');
+    assert.match(status.error, /重新.*选择/);
+    assert.equal(scans, 1);
+    assert.equal(pages.length, 1);
+    assert.equal(pages[0].closed, true);
+  });
+}
+
+test('recovery waits through an empty directory and confirms the original tab with a changed title', async (t) => {
+  let lists = [[left], [left], [], [{ ...left, title: 'Listed title' }]];
   const pages = [];
   const service = new ConnectionService({
-    list: async () => targets,
-    attach: async (_, id) => {
-      const page = new Page(targets.find((target) => target.id === id));
+    async list() { return lists.shift(); },
+    async attach() {
+      const page = new Page({ ...left, title: pages.length ? 'Updated live title' : left.title });
       pages.push(page);
       return page;
     },
-  }, { recoveryDelays: [0] });
+  }, { recoveryDelays: [0, 0] });
   t.after(() => service.dispose());
-  await service.run(connect('A'));
-  targets = [
-    { ...left, id: 'A-2', [browserKey]: 'browser-2' },
-    { ...left, id: 'A', title: 'Reused ID, same URL', [browserKey]: 'browser-2' },
-  ];
-  pages[0].lose();
-  await delay(20);
-  assert.equal(service.status().target.id, 'A-2');
-  assert.equal(pages[0].closed, true);
-
-  targets = [{ ...left, id: 'A-3' }, { ...left, id: 'A-4' }];
-  pages[1].lose();
-  await delay(20);
-  assert.equal(service.status().state, 'failed');
+  await connect(service, 'A');
+  const status = await afterLoss(service, pages[0]);
+  assert.equal(status.connected, true);
+  assert.equal(status.target.id, 'A');
+  assert.equal(status.target.title, 'Updated live title');
   assert.equal(pages.length, 2);
 });
 
-test('initial retry only attaches a matching page after the bridge browser changes', async (t) => {
+test('recovery stops at a live URL mismatch even when the directory still lists the expected URL', async (t) => {
+  const pages = [];
+  const service = new ConnectionService({
+    async list() { return [left]; },
+    async attach() {
+      const page = new Page(pages.length ? { ...left, url: right.url } : left);
+      pages.push(page);
+      return page;
+    },
+  }, { recoveryDelays: [0, 0] });
+  t.after(() => service.dispose());
+  await connect(service, 'A');
+  const status = await afterLoss(service, pages[0]);
+  assert.equal(status.state, 'failed');
+  assert.match(status.error, /重新.*选择/);
+  assert.equal(pages.length, 2);
+  assert.equal(pages[1].closed, true);
+});
+
+test('initial retry requests a new selection if the bridge changes browser', async (t) => {
   const first = { ...left, [browserKey]: 'before' };
   const original = { ...left, id: 'A-2', [browserKey]: 'after' };
   const unrelated = { ...first, title: 'Same URL in another tab', [browserKey]: 'after' };
@@ -111,7 +163,7 @@ test('initial retry only attaches a matching page after the bridge browser chang
     },
   }, { retryDelays: [0, 0] });
   t.after(() => service.dispose());
-  const status = await service.run({ action: 'adopt', port: 9220 });
-  assert.deepEqual(attempts, [{ id: 'A', endpoint: 'before' }, { id: 'A-2', endpoint: 'after' }]);
-  assert.equal(status.target.title, left.title);
+  await assert.rejects(service.run({ action: 'adopt', port: 9220 }), { code: 'TARGET_CHANGED' });
+  assert.deepEqual(attempts, [{ id: 'A', endpoint: 'before' }]);
+  assert.equal(service.status().state, 'failed');
 });

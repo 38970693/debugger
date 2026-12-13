@@ -11,19 +11,19 @@ Creator CDP 客户端 → 9220 接管端点 → relay ← 9221/plugin ← CDP Br
 1. `CDP.List({host:"127.0.0.1",port:9220})`，参考超时 3 秒，过滤 HTTP/HTTPS page。
 2. 保留原始 ID、URL、标题、可得的 active/tabId；根据当前 ID 标记 connected。
 3. 目录不完整时，用独立临时浏览器 WebSocket 调 Bridge 自定义 `Tab.getMuteStatus({cdpOnly:false})` 补扫。只取合法数字 tab ID 与 HTTP/HTTPS URL，连接和命令分别参考 1.5 秒上限。
-4. 补扫失败保留主目录，结束或迟到返回均清理临时连接。补扫按原始 URL 去重，但不能因此合并主目录中同 URL 的多个真实目标。
+4. 通过 `Target.getTargetInfo` 确认补扫结果的实际 CDP target ID，再按该 ID 合入主目录。页面缺少可确认的 ID 时保留已有目录，相关 URL 的自动选页会提示重新扫描。补扫结束后释放临时连接。
 
 发现连接与业务页签 session 分开；不能在已附着的页面 session 上执行浏览器级补扫。
 
-用户资料标注 `cdp-tunnel@3.6.4` 支持数字字符串 ID 映射 tabId，其他 ID 经 `chrome.debugger.getTargets()` 定位。目标 ID 必须原样保留，不能擅自转成数字或重写。
+数字 tab ID 可随 Chrome 会话重用。补扫结果保留 `tabId` 供诊断，选择和恢复使用 Chrome 返回的 CDP target ID。
 
 ## 附着与页面会话
 
 1. 从选页端口调用 `CDP.Version`，校验 `webSocketDebuggerUrl` 为 `ws:`、本地主机、同一发现端口、`/devtools/browser/` 路径，连接主机统一为 `127.0.0.1`。
 2. 连接浏览器 WebSocket，发送 `Target.attachToTarget({targetId,flatten:true})`。
-3. 仅在已经连通 9220 WebSocket、随后附着失败时，参考实现关闭原连接并回退 `ws://127.0.0.1:9221/client`，使用同一 ID 重试。版本发现或首次 socket 失败不进入这个内部回退。
+3. 打开 WebSocket 后、附着前复核浏览器来源。若来源变化或该端点拒绝附着，提示重新扫描并选页。
 4. 用返回的 `sessionId` 包装页面 session：Runtime/Page/Input/Network 等页面命令携带该 ID，页面事件按 ID 过滤；Browser/Target 使用浏览器级连接。
-5. 结果为 `connected=true`、`transport=chrome-cdp`，再经页面会话读取实际标题和 URL。连接不隐式启动监控。
+5. 经页面会话读取实际标题和 URL，再次确认浏览器来源，随后提交 `connected=true`、`transport=chrome-cdp`。连接不隐式启动监控。
 
 ```jsonl
 {"id":1,"method":"Target.attachToTarget","params":{"targetId":"37","flatten":true}}
@@ -31,7 +31,7 @@ Creator CDP 客户端 → 9220 接管端点 → relay ← 9221/plugin ← CDP Br
 {"id":2,"method":"Runtime.evaluate","params":{"expression":"document.title","returnByValue":true},"sessionId":"session-demo"}
 ```
 
-`9221/client` 是特定旧兼容路径，不应当作日常接管入口；实际兼容策略需对锁定版本核验。
+`9221/client` 是旧兼容路径。3.6.4 的该端点可将客户端配给首个浏览器，所以本插件通过带浏览器 ID 的接管端点附着。
 
 ## 断开
 
@@ -67,7 +67,7 @@ Invoke-RestMethod -Uri 'http://127.0.0.1:9220/json/list' -TimeoutSec 3
 
 - 主目录为空、数字 tab ID、补扫超时，临时 socket 全部回收。
 - 两个同 URL 页签不被误合并；不同 session 的事件隔离。
-- 只有附着失败触发指定内部回退，原连接释放。
+- 接管端点拒绝或来源变化时提示重选，释放本次连接。
 - 切换、断开后旧回包及恢复任务失效，两张用户页均保留。
 - 分别记录扩展安装、relay、扩展在线、目标回读及网络绑定。
 

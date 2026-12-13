@@ -11,7 +11,7 @@ class Element extends EventTarget {
   disabled = false;
   dataset = {};
   options = [];
-  replaceChildren(...children) { this.options = children; }
+  replaceChildren(...children) { this.options = children; this.value = children[0]?.value ?? ''; }
   add(item) { this.options.push(item); }
 }
 
@@ -21,11 +21,26 @@ function deferred() {
   return { promise, resolve };
 }
 
-test('a delayed panel poll cannot overwrite a completed connection and close removes polling and listeners', async () => {
+function loadPanel(request) {
   const directory = join(__dirname, '..', 'panels', 'browser');
-  const calls = [];
   const timers = new Map();
   let interval = 0;
+  const context = {
+    __dirname: directory, require, module: { exports: {} }, AbortController,
+    Option: class { constructor(text, value) { this.textContent = text; this.value = value; } },
+    setInterval(handler) { timers.set(++interval, handler); return interval; },
+    clearInterval(id) { timers.delete(id); },
+    Editor: { Panel: { define: (config) => config }, Message: { request } },
+  };
+  runInNewContext(readFileSync(join(directory, 'index.js'), 'utf8'), context);
+  const panel = context.module.exports;
+  const elements = Object.fromEntries(Object.keys(panel.$).map((key) => [key, new Element()]));
+  elements.port.value = '9220';
+  return { panel, elements, view: { $: elements }, timers };
+}
+
+test('a delayed panel poll cannot overwrite a completed connection and close removes polling and listeners', async () => {
+  const calls = [];
   const connection = deferred();
   const staleInfo = deferred();
   let delayedPoll = false;
@@ -43,21 +58,8 @@ test('a delayed panel poll cannot overwrite a completed connection and close rem
     }
     throw new Error('Unhandled IPC request');
   }
-  const context = {
-    __dirname: directory,
-    require,
-    module: { exports: {} },
-    AbortController,
-    setInterval(handler) { timers.set(++interval, handler); return interval; },
-    clearInterval(id) { timers.delete(id); },
-    Editor: { Panel: { define: (config) => config }, Message: { request } },
-  };
-  runInNewContext(readFileSync(join(directory, 'index.js'), 'utf8'), context);
-  const panel = context.module.exports;
-  const elements = Object.fromEntries(Object.keys(panel.$).map((key) => [key, new Element()]));
-  elements.port.value = '9220';
+  const { panel, elements, view, timers } = loadPanel(request);
   elements.url.value = target.url;
-  const view = { $: elements };
   panel.ready.call(view);
   await settle();
   assert.equal(elements.state.textContent, '未连接');
@@ -82,4 +84,44 @@ test('a delayed panel poll cannot overwrite a completed connection and close rem
   await settle();
   assert.equal(timers.size, 1);
   panel.close.call(view);
+});
+
+test('panel drops a stale selection and requires the user to select the new scan result', async (t) => {
+  const target = { id: '42', title: 'Preview', url: 'http://localhost:7456/' };
+  let selectionKey = 'first-browser';
+  let status = { state: 'disconnected', revision: 0 };
+  const connecting = [];
+  const { panel, elements, view, timers } = loadPanel(async (_, message, input) => {
+    if (message === 'list-browser-targets') return { ok: true, data: [{ ...target, selectionKey }] };
+    if (input?.action === 'connect') {
+      connecting.push(input.selectionKey);
+      return { ok: false, error: { code: 'TARGET_CHANGED', message: '请重新扫描并选择页签' } };
+    }
+    return { ok: true, data: status };
+  });
+  panel.ready.call(view);
+  t.after(() => panel.close.call(view));
+  const scan = async () => { elements.scan.dispatchEvent(new Event('click')); await settle(); };
+  const select = () => { elements.targets.value = '42'; elements.targets.dispatchEvent(new Event('change')); };
+  await scan();
+  select();
+  await scan();
+  assert.equal(elements.targets.value, '42');
+  status = { state: 'connected', connected: true, revision: 1, port: 9220, target, selectionKey: 'first-browser' };
+  await [...timers.values()][0]();
+  assert.match(elements.targets.options[1].textContent, /^已连接/);
+  status = { ...status, revision: 2, selectionKey: 'second-browser' };
+  await [...timers.values()][0]();
+  assert.doesNotMatch(elements.targets.options[1].textContent, /^已连接/);
+  selectionKey = 'second-browser';
+  await scan();
+  assert.equal(elements.targets.value, '');
+  assert.equal(elements.connect.disabled, true);
+  select();
+  elements.connect.dispatchEvent(new Event('click'));
+  await settle();
+  assert.deepEqual(connecting, ['second-browser']);
+  assert.equal(elements.message.textContent, '请重新扫描并选择页签');
+  assert.equal(elements.targets.value, '');
+  assert.equal(elements.connect.disabled, true);
 });

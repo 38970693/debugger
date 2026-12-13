@@ -1,7 +1,7 @@
 const http = require('node:http');
 const { EventEmitter } = require('node:events');
 const WebSocket = require('ws');
-const { BrowserError, isWebUrl, browserKey } = require('./contract.cjs');
+const { BrowserError, isWebUrl, normalizedUrl, browserKey, unconfirmedUrls } = require('./contract.cjs');
 
 const HOST = '127.0.0.1';
 const RELAY_PORT = 9221;
@@ -57,14 +57,10 @@ function endpointAt(version, port) {
   throw transportError('Bridge 返回了无效的浏览器调试地址');
 }
 
-function mergeTabs(targets, tabs) {
+async function mergeTabs(targets, tabs, browser, signal, unconfirmed) {
   const directory = new Map();
   const extra = new Map();
-  for (const target of targets.values()) {
-    const group = directory.get(target.url) || [];
-    group.push(target.id);
-    directory.set(target.url, group);
-  }
+  for (const { url } of targets.values()) directory.set(url, (directory.get(url) ?? 0) + 1);
   const ids = new Set();
   for (const tab of tabs) {
     if (!Number.isSafeInteger(tab?.id) || tab.id < 0 || !isWebUrl(tab.url) || tab.url.length > 8192) continue;
@@ -78,14 +74,27 @@ function mergeTabs(targets, tabs) {
     });
     extra.set(tab.url, group);
   }
-  for (const [url, group] of extra) {
-    const mainIds = directory.get(url) || [];
-    if (group.length <= mainIds.length) continue;
-    // There is no reliable mapping from a debugger ID to these Chrome tab IDs.
-    // Use the complete tab group when the debugger directory omitted a same-URL tab.
-    for (const id of mainIds) targets.delete(id);
-    for (const tab of group) targets.set(tab.id, tab);
+  const missing = [...extra].flatMap(([url, group]) => group.length > (directory.get(url) ?? 0) ? group : []);
+  const unresolved = new Set(missing);
+  for (let offset = 0; offset < missing.length; offset += 8) {
+    if (signal.aborted) break;
+    const resolved = await Promise.allSettled(missing.slice(offset, offset + 8).map(async (tab) => {
+      // Numeric tab IDs are only unique within one Chrome session.
+      const reply = await browser.send('Target.getTargetInfo', { targetId: tab.id }, { signal, timeout: 1500 });
+      const info = reply?.targetInfo;
+      if (info?.type !== 'page' || typeof info.targetId !== 'string' || !info.targetId ||
+          info.targetId === tab.id || info.targetId.length > 500 || !isWebUrl(info.url) ||
+          normalizedUrl(info.url) !== normalizedUrl(tab.url)) return;
+      return { tab, targetId: info.targetId };
+    }));
+    for (const outcome of resolved) {
+      if (outcome.status !== 'fulfilled' || !outcome.value) continue;
+      const { tab, targetId } = outcome.value;
+      targets.set(targetId, { ...tab, id: targetId });
+      unresolved.delete(tab);
+    }
   }
+  for (const tab of unresolved) unconfirmed.add(normalizedUrl(tab.url));
 }
 
 class CdpSocket extends EventEmitter {
@@ -194,13 +203,14 @@ class CdpSocket extends EventEmitter {
 }
 
 class BridgePage extends EventEmitter {
-  constructor(browser, sessionId, targetId, release) {
+  constructor(browser, sessionId, targetId, release, verifySource) {
     super();
     this.browser = browser;
     this.sessionId = sessionId;
     this.closed = false;
     this.lost = false;
     this.release = release;
+    this.verifySource = verifySource;
     const lost = () => {
       if (this.closed || this.lost) return;
       this.lost = true;
@@ -221,7 +231,7 @@ class BridgePage extends EventEmitter {
     };
   }
 
-  async identity(signal) {
+  async identity(signal, { confirmSource = false } = {}) {
     const reply = await this.browser.send('Runtime.evaluate', {
       expression: '({title: document.title, url: location.href})',
       returnByValue: true,
@@ -231,6 +241,7 @@ class BridgePage extends EventEmitter {
         value.url.length > 8192) {
       throw transportError('无法从指定页签读取 HTTP/HTTPS 页面身份');
     }
+    if (confirmSource) await this.verifySource(signal);
     return { url: value.url, title: value.title.slice(0, 1000) };
   }
 
@@ -341,15 +352,15 @@ class BridgeAdapter {
           ...(typeof entry.active === 'boolean' ? { active: entry.active } : {}),
         });
       }
-      if (port === this.takeoverPort) {
-        const tabs = await this.supplement(endpoint, signal);
-        mergeTabs(targets, tabs);
-      }
+      const unconfirmed = new Set();
+      if (port === this.takeoverPort) await this.supplement(targets, endpoint, signal, unconfirmed);
       if (await this.version(port, signal) !== endpoint) {
-        throw transportError('扫描期间 Bridge 所连接的浏览器已更换');
+        throw new BrowserError('TARGET_CHANGED', '扫描期间 Bridge 所连接的浏览器已更换，请重新扫描并选择页签');
       }
       signal?.throwIfAborted();
-      return Array.from(targets.values(), (target) => ({ ...target, [browserKey]: endpoint }));
+      const found = Array.from(targets.values(), (target) => ({ ...target, [browserKey]: endpoint }));
+      found[unconfirmedUrls] = unconfirmed;
+      return found;
     } catch (error) {
       signal?.throwIfAborted();
       if (error instanceof BrowserError) throw error;
@@ -357,77 +368,75 @@ class BridgeAdapter {
     }
   }
 
-  async supplement(endpoint, signal) {
+  async supplement(targets, endpoint, signal, unconfirmed) {
     let lease;
     try {
       lease = await this.acquire(endpoint, signal, 1500);
       const data = await lease.browser.send('Tab.getMuteStatus', { cdpOnly: false }, { signal, timeout: 1500 });
-      return Array.isArray(data?.tabs) ? data.tabs : [];
+      if (Array.isArray(data?.tabs)) {
+        const deadline = AbortSignal.timeout(1500);
+        await mergeTabs(targets, data.tabs, lease.browser, signal ? AbortSignal.any([signal, deadline]) : deadline, unconfirmed);
+      }
     } catch {
-      return [];
+      // Keep the discovery directory when the optional supplement is unavailable.
     } finally {
       await lease?.release();
     }
   }
 
-  async attach(port, id, signal, expectedEndpoint) {
-    const endpoint = await this.version(port, signal);
-    if (expectedEndpoint && endpoint !== expectedEndpoint) {
-      throw transportError('Bridge 所连接的浏览器已更换，需重新枚举页签');
-    }
-    const attachTo = async (lease) => {
-      let waitingForLateReply = false;
-      let finishLateCleanup;
-      try {
-        signal?.throwIfAborted();
-        // Wait for the attach response even on cancellation so its session can be detached.
-        const attached = await lease.browser.send('Target.attachToTarget', { targetId: id, flatten: true }, {
-          timeout: this.attachTimeoutMs,
-          lateReply: {
-            graceMs: this.lateAttachGraceMs,
-            onTimeout: () => {
-              waitingForLateReply = true;
-              const cleanup = new Promise((resolve) => { finishLateCleanup = resolve; });
-              this.lateAttachments.add(cleanup);
-              void cleanup.then(() => this.lateAttachments.delete(cleanup));
-            },
-            cleanup: async (late) => {
-              try {
-                if (typeof late?.sessionId === 'string' && late.sessionId) {
-                  await lease.browser.send('Target.detachFromTarget', { sessionId: late.sessionId }, { timeout: 1500 });
-                }
-              } finally {
-                try {
-                  await lease.release();
-                } finally {
-                  finishLateCleanup();
-                }
-              }
-            },
-          },
-        });
-        if (typeof attached?.sessionId !== 'string' || !attached.sessionId) throw transportError('Bridge 未返回页签会话 ID');
-        const page = new BridgePage(lease.browser, attached.sessionId, id, lease.release);
-        if (signal?.aborted) {
-          await page.dispose();
-          signal.throwIfAborted();
-        }
-        return page;
-      } catch (error) {
-        // Keep the lease until the bounded late reply cleanup finishes. Other pages can still use this socket.
-        if (!waitingForLateReply) await lease.release();
-        throw error;
+  async attach(port, id, signal, expectedEndpoint, verifyRoute) {
+    const verifySource = async (checkSignal) => {
+      await verifyRoute?.(checkSignal);
+      if (await this.version(port, checkSignal) !== expectedEndpoint) {
+        throw new BrowserError('TARGET_CHANGED', 'Bridge 所连接的浏览器已更换，请重新扫描并选择页签');
       }
     };
-    const lease = await this.acquire(endpoint, signal);
+    const lease = await this.acquire(expectedEndpoint, signal);
+    let waitingForLateReply = false;
+    let finishLateCleanup;
     try {
-      return await attachTo(lease);
-    } catch (error) {
+      await verifySource(signal);
       signal?.throwIfAborted();
-      if (port !== this.takeoverPort || error.code !== 'CDP_REJECTED') throw error;
-      if (this.browsers.has(endpoint)) throw error;
-      const fallback = await this.acquire(`ws://${HOST}:${this.relayPort}/client`, signal);
-      return attachTo(fallback);
+      // Wait for the attach response even on cancellation so its session can be detached.
+      const attached = await lease.browser.send('Target.attachToTarget', { targetId: id, flatten: true }, {
+        timeout: this.attachTimeoutMs,
+        lateReply: {
+          graceMs: this.lateAttachGraceMs,
+          onTimeout: () => {
+            waitingForLateReply = true;
+            const cleanup = new Promise((resolve) => { finishLateCleanup = resolve; });
+            this.lateAttachments.add(cleanup);
+            void cleanup.then(() => this.lateAttachments.delete(cleanup));
+          },
+          cleanup: async (late) => {
+            try {
+              if (typeof late?.sessionId === 'string' && late.sessionId) {
+                await lease.browser.send('Target.detachFromTarget', { sessionId: late.sessionId }, { timeout: 1500 });
+              }
+            } finally {
+              try {
+                await lease.release();
+              } finally {
+                finishLateCleanup();
+              }
+            }
+          },
+        },
+      });
+      if (typeof attached?.sessionId !== 'string' || !attached.sessionId) throw transportError('Bridge 未返回页签会话 ID');
+      const page = new BridgePage(lease.browser, attached.sessionId, id, lease.release, verifySource);
+      if (signal?.aborted) {
+        await page.dispose();
+        signal.throwIfAborted();
+      }
+      return page;
+    } catch (error) {
+      // Keep the lease until the bounded late reply cleanup finishes. Other pages can still use this socket.
+      if (!waitingForLateReply) await lease.release();
+      if (error.code === 'CDP_REJECTED') {
+        throw new BrowserError('TARGET_CHANGED', '所选浏览器拒绝附着，请重新扫描并选择页签');
+      }
+      throw error;
     }
   }
 

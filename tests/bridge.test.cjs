@@ -2,11 +2,16 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { createServer } = require('node:http');
 const { once, EventEmitter } = require('node:events');
+const { setTimeout: delay } = require('node:timers/promises');
 const { WebSocketServer } = require('ws');
 const { BridgeAdapter } = require('../src/bridge.cjs');
 const { ConnectionService } = require('../src/connection.cjs');
 
-test('Bridge uses scoped page commands and can fall back after attach rejection', async (t) => {
+function connectSelection(service, port, { id, selectionKey }) {
+  return service.run({ action: 'connect', port, targetId: id, selectionKey });
+}
+
+test('Bridge uses scoped page commands and requires a new selection after the named endpoint rejects attach', async (t) => {
   const url = 'http://127.0.0.1:7457/';
   const entries = [
     { id: 'alpha', url, title: 'First', type: 'page' },
@@ -25,8 +30,14 @@ test('Bridge uses scoped page commands and can fall back after attach rejection'
   const opened = new Set();
   const detached = [];
   const identities = [];
+  const attachPaths = [];
+  let fallbackConnections = 0;
+  let rejectAttach = false;
+  let extraTargetId = 'extra';
+  let thirdTargetAvailable = true;
   let supplemental = [{ id: 87, url: url + 'other', title: 'Extra' }, { id: 88, url, title: 'Duplicate' }];
   sockets.on('connection', (socket, req) => {
+    if (req.url === '/client') fallbackConnections += 1;
     opened.add(socket);
     socket.on('close', () => opened.delete(socket));
     socket.on('message', (raw) => {
@@ -35,10 +46,16 @@ test('Bridge uses scoped page commands and can fall back after attach rejection'
       if (method === 'Tab.getMuteStatus') {
         assert.deepEqual(params, { cdpOnly: false });
         answer({ result: { tabs: supplemental } });
+      } else if (method === 'Target.getTargetInfo') {
+        const tab = supplemental.find(({ id }) => String(id) === params.targetId);
+        if (tab.id === 90 && !thirdTargetAvailable) return answer({ error: { message: 'Target not found' } });
+        const targetId = { 87: extraTargetId, 88: 'alpha', 89: 'beta', 90: 'third' }[tab.id];
+        answer({ result: { targetInfo: { targetId, type: 'page', url: tab.url } } });
       } else if (method === 'Target.attachToTarget') {
         assert.equal(sessionId, undefined);
         assert.deepEqual(params, { targetId: 'beta', flatten: true });
-        if (req.url !== '/client') return answer({ error: { message: 'legacy endpoint' } });
+        attachPaths.push(req.url);
+        if (rejectAttach && req.url !== '/client') return answer({ error: { message: 'attach rejected' } });
         answer({ result: { sessionId: 'test-session' } });
       } else if (method === 'Runtime.evaluate') {
         identities.push(sessionId);
@@ -61,14 +78,21 @@ test('Bridge uses scoped page commands and can fall back after attach rejection'
     await new Promise((resolve) => server.close(resolve));
   });
   const listing = await service.run({ action: 'list', port });
-  assert.deepEqual(listing.map(({ id }) => id), ['alpha', 'beta', '87']);
+  assert.deepEqual(listing.map(({ id }) => id), ['alpha', 'beta', 'extra']);
+  extraTargetId = 'replacement';
+  await assert.rejects(connectSelection(service, port, listing[2]), { code: 'TARGET_CHANGED' });
+  assert.deepEqual(attachPaths, []);
   supplemental = [
     { id: 88, url, title: 'First' }, { id: 89, url, title: 'Second' }, { id: 90, url, title: 'Third' },
   ];
-  assert.deepEqual((await service.run({ action: 'list', port })).map(({ id }) => id), ['88', '89', '90']);
+  assert.deepEqual((await service.run({ action: 'list', port })).map(({ id }) => id), ['alpha', 'beta', 'third']);
   await assert.rejects(service.run({ action: 'adopt', port, url }), { code: 'AMBIGUOUS_REFERENCE' });
+  thirdTargetAvailable = false;
+  assert.deepEqual((await service.run({ action: 'list', port })).map(({ id }) => id), ['alpha', 'beta']);
+  await assert.rejects(service.run({ action: 'adopt', port, url }), { code: 'TARGET_CHANGED' });
   supplemental = [];
-  const status = await service.run({ action: 'connect', port, targetId: 'beta' });
+  const beta = listing.find(({ id }) => id === 'beta');
+  const status = await connectSelection(service, port, beta);
   assert.equal(status.target.title, 'Second (actual)');
   assert.equal(status.transport, 'chrome-cdp');
   for (const socket of opened) {
@@ -78,13 +102,18 @@ test('Bridge uses scoped page commands and can fall back after attach rejection'
   assert.deepEqual(identities, ['test-session', 'test-session']);
   assert.equal((await service.run({ action: 'disconnect' })).connected, false);
   assert.deepEqual(detached, ['test-session']);
+  rejectAttach = true;
+  await assert.rejects(connectSelection(service, port, beta), { code: 'TARGET_CHANGED' });
+  assert.deepEqual(attachPaths, ['/devtools/browser/fixture', '/devtools/browser/fixture']);
+  assert.equal(fallbackConnections, 0);
+  assert.equal(service.status().connected, false);
   assert.deepEqual(await service.bridgeStatus(port), {
     installed: 'unknown', relayAvailable: true, extensionConnected: true, discoveryAvailable: true,
     port, version: '3.6.4',
   });
 });
 
-test('the single takeover socket remains usable for scans and switching between two pages', async (t) => {
+test('the single takeover socket supports switching and reattaches the same tab after loss', async (t) => {
   const pages = [
     { id: 'first', url: 'http://localhost:7457/first', title: 'First', type: 'page' },
     { id: 'second', url: 'http://localhost:7457/second', title: 'Second', type: 'page' },
@@ -106,13 +135,16 @@ test('the single takeover socket remains usable for scans and switching between 
     if (req.url === '/client') fallback += 1;
     if (activeSocket) return socket.close(1008, 'one takeover client');
     activeSocket = socket;
-    socket.on('close', () => { activeSocket = undefined; });
+    socket.on('close', () => {
+      activeSocket = undefined;
+      browserSessions.clear();
+    });
     socket.on('message', (message) => {
       const { id, method, params, sessionId } = JSON.parse(message.toString());
       let result = {};
       if (method === 'Target.attachToTarget') {
         const target = pages.find((page) => page.id === params.targetId);
-        const id = 'session-' + target.id;
+        const id = `session-${target.id}-${attached.length + 1}`;
         browserSessions.set(id, target);
         attached.push(id);
         result = { sessionId: id };
@@ -138,12 +170,25 @@ test('the single takeover socket remains usable for scans and switching between 
     await new Promise((resolve) => sockets.close(resolve));
     await new Promise((resolve) => http.close(resolve));
   });
-  await service.run({ action: 'connect', port, targetId: 'first' });
-  assert.deepEqual((await service.run({ action: 'list', port })).map(({ connected }) => connected), [true, false]);
-  await service.run({ action: 'connect', port, targetId: 'second' });
+  const [first] = await service.run({ action: 'list', port });
+  await connectSelection(service, port, first);
+  const listing = await service.run({ action: 'list', port });
+  assert.deepEqual(listing.map(({ connected }) => connected), [true, false]);
+  await connectSelection(service, port, listing.find(({ id }) => id === 'second'));
   assert.equal((await service.pageStatus()).target.id, 'second');
-  assert.deepEqual(attached, ['session-first', 'session-second']);
-  assert.deepEqual(detached, ['session-first']);
+  assert.deepEqual(attached, ['session-first-1', 'session-second-2']);
+  assert.deepEqual(detached, ['session-first-1']);
+  const beforeLoss = service.status().revision;
+  activeSocket.terminate();
+  const deadline = performance.now() + 2000;
+  while (performance.now() < deadline) {
+    const { revision, connected } = service.status();
+    if (revision > beforeLoss && connected) break;
+    await delay(10);
+  }
+  assert.equal(service.status().connected, true);
+  assert.equal((await service.pageStatus()).target.id, 'second');
+  assert.deepEqual(attached, ['session-first-1', 'session-second-2', 'session-second-3']);
   await service.run({ action: 'disconnect' });
   assert.equal(fallback, 0);
   assert.equal(browserSessions.size, 0);
@@ -204,10 +249,11 @@ test('a cancelled attach which exceeds its deadline can still detach without clo
     await new Promise((resolve) => wss.close(resolve));
     await new Promise((resolve) => http.close(resolve));
   });
+  const [slow, fast] = await service.run({ action: 'list', port });
   const reachedRelay = once(events, 'slow-attach');
-  const cancelled = assert.rejects(service.run({ action: 'connect', port, targetId: 'slow' }), { code: 'REVISION_CONFLICT' });
+  const cancelled = assert.rejects(connectSelection(service, port, slow), { code: 'REVISION_CONFLICT' });
   await reachedRelay;
-  const next = await service.run({ action: 'connect', port, targetId: 'fast' });
+  const next = await connectSelection(service, port, fast);
   await cancelled;
   assert.equal(service.status().revision, next.revision);
   const detachedLate = once(events, 'detach');
@@ -218,7 +264,7 @@ test('a cancelled attach which exceeds its deadline can still detach without clo
   assert.deepEqual([...attached.keys()], ['fast']);
 
   const secondAttach = once(events, 'slow-attach');
-  const cancelledByUnload = assert.rejects(service.run({ action: 'connect', port, targetId: 'slow' }), { code: 'REVISION_CONFLICT' });
+  const cancelledByUnload = assert.rejects(connectSelection(service, port, slow), { code: 'REVISION_CONFLICT' });
   await secondAttach;
   const unloaded = service.dispose();
   await cancelledByUnload;
@@ -246,3 +292,51 @@ test('discovery rejects a directory collected while the extension reconnected', 
   t.after(() => new Promise((resolve) => server.close(resolve)));
   await assert.rejects(new BridgeAdapter().list(server.address().port), /扫描期间.*浏览器已更换/);
 });
+
+for (const changeDuring of ['handshake', 'page identity']) {
+  test(`a source change during ${changeDuring} prevents the selected tab from becoming active`, async (t) => {
+    let browser = 'original';
+    const target = { id: '8', type: 'page', url: 'http://localhost:7457/', title: 'Fixture' };
+    const server = createServer((req, res) => {
+      res.end(JSON.stringify(req.url === '/json/list' ? [target] : {
+        Browser: 'Chrome/test (cdp-tunnel/3.6.4)', totalPlugins: 1,
+        webSocketDebuggerUrl: `ws://127.0.0.1:${server.address().port}/devtools/browser/${browser}`,
+      }));
+    });
+    const sockets = new WebSocketServer({ server });
+    const opened = [];
+    const methods = [];
+    sockets.on('connection', (socket, req) => {
+      opened.push(req.url);
+      if (changeDuring === 'handshake') browser = 'replacement';
+      socket.on('message', (raw) => {
+        const { id, method, sessionId } = JSON.parse(raw);
+        methods.push(method);
+        let result = {};
+        if (method === 'Target.attachToTarget') result = { sessionId: 'page-session' };
+        if (method === 'Runtime.evaluate') {
+          browser = 'replacement';
+          result = { result: { value: { url: target.url, title: target.title } } };
+        }
+        socket.send(JSON.stringify({ id, sessionId, result }));
+      });
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const port = server.address().port;
+    const service = new ConnectionService(new BridgeAdapter({ takeoverPort: 0 }));
+    t.after(async () => {
+      await service.dispose();
+      for (const client of sockets.clients) client.terminate();
+      await new Promise((resolve) => sockets.close(resolve));
+      await new Promise((resolve) => server.close(resolve));
+    });
+    const [selected] = await service.run({ action: 'list', port });
+    await assert.rejects(connectSelection(service, port, selected), { code: 'TARGET_CHANGED' });
+    assert.deepEqual(opened, ['/devtools/browser/original']);
+    assert.deepEqual(methods, changeDuring === 'handshake'
+      ? []
+      : ['Target.attachToTarget', 'Runtime.evaluate', 'Target.detachFromTarget']);
+    assert.equal(service.status().connected, false);
+  });
+}

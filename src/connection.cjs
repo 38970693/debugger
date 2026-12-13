@@ -1,5 +1,6 @@
 const { setTimeout: delay } = require('node:timers/promises');
-const { BrowserError, normalizedUrl, browserKey } = require('./contract.cjs');
+const { createHash } = require('node:crypto');
+const { BrowserError, normalizedUrl, browserKey, unconfirmedUrls } = require('./contract.cjs');
 
 const REPLACED = () => new BrowserError('REVISION_CONFLICT', '连接请求已被较新的操作取代');
 const MISSING = () => new BrowserError('NOT_FOUND', '找不到目标页签，请刷新列表并确认页面已打开');
@@ -7,17 +8,19 @@ const AMBIGUOUS = (targets) => new BrowserError('AMBIGUOUS_REFERENCE', '多个�
   targetIds: targets.map(({ id }) => id),
 });
 
-function byIdentity(targets, original) {
-  if (!original?.url || original.title === undefined) return undefined;
-  const matches = targets.filter(({ url, title }) =>
-    normalizedUrl(url) === normalizedUrl(original.url) && title === original.title);
-  if (matches.length > 1) throw AMBIGUOUS(matches);
-  return matches[0];
+function selectionKey(port, target) {
+  if (!target[browserKey]) throw new BrowserError('TARGET_CHANGED', '无法确认浏览器来源，请重新扫描并选择页签');
+  const identity = [port, target[browserKey], target.id, normalizedUrl(target.url)];
+  return createHash('sha256').update(JSON.stringify(identity)).digest('base64url');
 }
 
 function recoverTarget(targets, original) {
-  return targets.find((target) => target.id === original.id && target[browserKey] === original[browserKey] &&
-    normalizedUrl(target.url) === normalizedUrl(original.url)) || byIdentity(targets, original);
+  if (!targets.length) throw new BrowserError('NOT_FOUND', '未找到原页签，请重新扫描并选择页签');
+  const target = targets.find((entry) => entry.id === original.id && entry[browserKey] === original[browserKey]);
+  if (!original[browserKey] || !target || normalizedUrl(target.url) !== normalizedUrl(original.url)) {
+    throw new BrowserError('TARGET_CHANGED', '原浏览器或页签已变化，请重新扫描并选择页签');
+  }
+  return target;
 }
 
 function publicTarget(target) {
@@ -27,7 +30,16 @@ function publicTarget(target) {
 
 function selectTarget(targets, input, current) {
   if (input.action === 'connect') {
-    return targets.find(({ id }) => id === input.targetId) || byIdentity(targets, input);
+    const target = targets.find(({ id }) => id === input.targetId);
+    if (!target || input.selectionKey !== selectionKey(input.port, target) ||
+        (input.url && normalizedUrl(input.url) !== normalizedUrl(target.url))) {
+      throw new BrowserError('TARGET_CHANGED', '扫描时的浏览器或页签已变化，请重新扫描并选择页签');
+    }
+    return target;
+  }
+  const unconfirmed = targets[unconfirmedUrls];
+  if (input.url ? unconfirmed?.has(normalizedUrl(input.url)) : unconfirmed?.size) {
+    throw new BrowserError('TARGET_CHANGED', '存在身份待确认的页签，请重新扫描并选择页签');
   }
   let candidates = input.url
     ? targets.filter(({ url }) => normalizedUrl(url) === normalizedUrl(input.url))
@@ -39,7 +51,8 @@ function selectTarget(targets, input, current) {
       const address = new URL(url);
       return ['localhost', '127.0.0.1'].includes(address.hostname) && address.port === '7456';
     },
-    ({ id }) => input.port === current?.port && id === current?.target.id,
+    (target) => current && input.port === current.port && target.id === current.target.id &&
+      target[browserKey] === current.target[browserKey],
   ]) {
     const matches = candidates.filter(preferred);
     if (matches.length === 1) return matches[0];
@@ -78,6 +91,7 @@ class ConnectionService {
         const targets = await this.adapter.list(input.port, this.lifetime.signal);
         return targets.map((target) => ({
           ...publicTarget(target),
+          selectionKey: selectionKey(input.port, target),
           connected: input.port === this.active?.port && target.id === this.active.target.id &&
             target[browserKey] === this.active.target[browserKey],
         }));
@@ -95,6 +109,7 @@ class ConnectionService {
       state: this.state, revision: this.revision, connected: Boolean(this.active),
       reconnecting: this.state === 'reconnecting', transport: current?.page.transport ?? 'chrome-cdp', launched: false,
       ...(current ? { port: current.port, target: publicTarget(current.target) } : {}),
+      ...(this.active ? { selectionKey: selectionKey(this.active.port, this.active.target) } : {}),
       ...(this.lastError ? { error: this.lastError } : {}),
     };
   }
@@ -124,7 +139,7 @@ class ConnectionService {
     let page;
     try {
       page = await this.adapter.attach(port, target.id, signal, target[browserKey]);
-      const identity = await page.identity(signal);
+      const identity = await page.identity(signal, { confirmSource: true });
       signal.throwIfAborted();
       if (page.lost) throw new BrowserError('TRANSPORT_ERROR', '目标在身份确认前断开');
       if (requiredUrl && normalizedUrl(identity.url) !== normalizedUrl(requiredUrl)) {
@@ -160,7 +175,7 @@ class ConnectionService {
           if (this.active?.target.id === target.id && this.active.port === input.port &&
               this.active.target[browserKey] === target[browserKey] && !this.active.page.lost) {
             const old = this.active;
-            const identity = await old.page.identity(signal);
+            const identity = await old.page.identity(signal, { confirmSource: true });
             signal.throwIfAborted();
             if (old !== this.active || old.page.lost) throw new BrowserError('TRANSPORT_ERROR', '页签已断开');
             if (normalizedUrl(identity.url) !== normalizedUrl(input.url || original.url)) {
@@ -224,14 +239,13 @@ class ConnectionService {
         await delay(wait, undefined, { signal });
         const targets = await this.adapter.list(old.port, signal);
         const target = recoverTarget(targets, old.target);
-        if (!target) throw MISSING();
         const attached = await this.prepare(target, old.port, signal, old.target.url);
         await this.commit(attached, signal);
         return;
       } catch (error) {
         if (signal.aborted) return;
         lastError = error instanceof BrowserError ? error.message : '恢复连接失败';
-        if (error.code === 'AMBIGUOUS_REFERENCE') break;
+        if (['TARGET_CHANGED', 'AMBIGUOUS_REFERENCE'].includes(error.code)) break;
       }
     }
     this.state = 'failed';

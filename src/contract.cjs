@@ -1,6 +1,7 @@
 const { z } = require('zod');
 
 const browserKey = Symbol('Bridge browser endpoint');
+const unconfirmedUrls = Symbol('URLs with unconfirmed tabs');
 const port = z.number().int().min(1).max(65535).default(9220);
 const webUrl = z.string().max(8192).refine(isWebUrl, '需提供 HTTP 或 HTTPS 地址');
 const strict = (shape) => z.strictObject(shape);
@@ -8,6 +9,7 @@ const connection = z.discriminatedUnion('action', [
   strict({ action: z.literal('list'), port }),
   strict({
     action: z.literal('connect'), port, targetId: z.string().min(1).max(500),
+    selectionKey: z.string().min(1).max(128).describe('list 返回的同一页签的 selectionKey'),
     url: webUrl.optional(), title: z.string().max(1000).optional(),
   }),
   strict({ action: z.literal('adopt'), port, url: webUrl.optional() }),
@@ -60,9 +62,12 @@ async function result(run) {
       return { ok: false, error: { code, message, ...(details ? { details } : {}) } };
     }
     if (error instanceof z.ZodError) {
+      const message = error.issues.some(({ path }) => path[0] === 'selectionKey')
+        ? '请重新扫描并选择页签，同时传入列表中的 id（targetId）和 selectionKey'
+        : '参数不符合工具契约';
       return {
         ok: false,
-        error: { code: 'INVALID_ARGUMENT', message: '参数不符合工具契约',
+        error: { code: 'INVALID_ARGUMENT', message,
           details: error.issues.map(({ path, code }) => ({ path, code })) },
       };
     }
@@ -70,4 +75,5 @@ async function result(run) {
   }
 }
 
-module.exports = { port, connection, page, health, manage, BrowserError, isWebUrl, normalizedUrl, result, browserKey };
+module.exports = { port, connection, page, health, manage, BrowserError, isWebUrl, normalizedUrl, result,
+  browserKey, unconfirmedUrls };
